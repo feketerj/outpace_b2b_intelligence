@@ -9,6 +9,10 @@ on:
   pull_request:
     branches: [main, develop]
 
+concurrency:
+  group: ci-guards-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   guard-checks:
     runs-on: ubuntu-latest
@@ -21,6 +25,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements.txt
 
       - name: Install test dependencies
         run: |
