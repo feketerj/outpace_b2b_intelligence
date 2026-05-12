@@ -1,0 +1,162 @@
+# Nightly Smoke
+# =============
+# Replaces the legacy "Nightly Monte Carlo" (retired May 2026).
+#
+# What this does:
+#   - Spins up MongoDB, seeds tenants, runs ONE full carfax pass
+#   - Validates SYNC-02 marker if API_URL is configured
+#   - Computes report hashes for drift detection
+#   - On failure: opens (or updates) a tracking issue so triage is async
+#
+# Why this replaces Monte Carlo:
+#   - 45-295 serial reruns of the same script never produced statistical
+#     value — every shard hit identical setup/teardown and shared deps.
+#   - A single nightly smoke catches the same regressions that mattered
+#     (dep drift, sync contract break, schema drift) in ~5 min, not ~40 min.
+#   - For real statistical sampling, run a dedicated load test (Locust/k6)
+#     on staging instead of abusing GitHub-hosted runners.
+
+name: Nightly Smoke
+
+on:
+  schedule:
+    # 06:00 UTC daily (01:00 CDT / 02:00 CST) — after most overnight deploys settle
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-smoke
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      mongodb:
+        image: mongo:7.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --eval 'db.runCommand({ping:1})'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      MONGO_URL: mongodb://localhost:27017
+      DB_NAME: outpace_intelligence
+      JWT_SECRET: nightly-smoke-secret
+      PYTHONPATH: .
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt
+          pip install pymongo bcrypt
+
+      - name: Seed test data
+        run: |
+          python scripts/seed_carfax_tenants.py
+          python scripts/seed_carfax_users.py
+
+      - name: Start API server
+        env:
+          RATE_LIMIT_DEFAULT: "1000/minute"
+          RATE_LIMIT_AUTH: "1000/minute"
+        run: |
+          uvicorn backend.server:app --host 0.0.0.0 --port 8000 &
+          # Wait for /api/health
+          for i in {1..30}; do
+            if curl -sf http://localhost:8000/api/health > /dev/null; then
+              echo "API ready after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Run carfax smoke (single pass, all strata)
+        env:
+          API_URL: http://localhost:8000
+        run: |
+          chmod +x carfax.sh
+          ./carfax.sh all
+
+      - name: Compute report hashes (drift detection)
+        if: always()
+        run: |
+          echo "=== NIGHTLY REPORT HASHES ===" | tee -a "$GITHUB_STEP_SUMMARY"
+          if ls carfax_reports/*.json 1>/dev/null 2>&1; then
+            for f in carfax_reports/*.json; do
+              sha256sum "$f" | tee -a "$GITHUB_STEP_SUMMARY"
+            done
+          else
+            echo "No carfax reports produced — investigate." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-carfax-reports
+          path: carfax_reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Open or update tracking issue on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = 'Nightly Smoke failed';
+            const body = [
+              `Nightly smoke failed on \`${context.sha.substring(0,7)}\`.`,
+              '',
+              `**Run:** ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              '',
+              'Common causes:',
+              '- Bad pin in `backend/requirements.txt` (pip resolution)',
+              '- Schema/contract drift (SYNC-02)',
+              '- Seed scripts out of sync with models',
+              '',
+              'This issue is auto-managed by `.github/workflows/nightly-smoke.yml`.',
+            ].join('\n');
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: 'nightly-smoke',
+              state: 'open',
+              per_page: 5,
+            });
+
+            if (existing.data.length > 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.data[0].number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['nightly-smoke', 'bug'],
+              });
+            }

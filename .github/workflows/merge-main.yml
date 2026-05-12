@@ -20,6 +20,10 @@ env:
   CI: "true"
   # PR_MODE is intentionally NOT set (allows SYNC-02)
 
+concurrency:
+  group: merge-main
+  cancel-in-progress: false
+
 jobs:
   full-verification:
     runs-on: ubuntu-latest
@@ -31,6 +35,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements.txt
       
       - name: Install dependencies
         working-directory: ${{ github.workspace }}
